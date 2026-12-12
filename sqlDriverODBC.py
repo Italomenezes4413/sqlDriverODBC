@@ -1,12 +1,24 @@
-import pyodbc
-import mysql.connector as mysql
+try:
+    import pyodbc
+except ImportError:  # imagem Docker usa só Postgres
+    pyodbc = None
+try:
+    import mysql.connector as mysql
+except ImportError:
+    mysql = None
 from datetime import datetime
 import socket 
-from pymongo import MongoClient
+try:
+    from pymongo import MongoClient
+except ImportError:
+    MongoClient = None
 import platform
-from models import Postgree
+# from config.models import Postgree
+from config.sqlDriverODBC.models import Postgree
 from typing import List
 import psycopg
+from psycopg import sql as pgsql
+from psycopg.conninfo import make_conninfo
 
 
 class SqlServer():
@@ -330,6 +342,18 @@ class Mongo:
 
 
 class Postgres:
+    '''
+    Espelho da classe SqlServer para PostgreSQL (psycopg 3).
+    Mesma interface: setCommand / stringPBS / stringPBSDicionario / insertPBS /
+    insertPBSFixed / insertPBSReturn / get_validation / ifExistTable / createTable / addColumnTable.
+
+    Diferenças propositais em relação ao SqlServer:
+      - setCommand aceita parâmetros opcionais (placeholders %s ou %(nome)s), evitando
+        montar SQL por concatenação/escape manual.
+      - stringPBSDicionario devolve as chaves em MAIÚSCULAS (o Postgres converte nomes sem
+        aspas para minúsculas; o código da API sempre leu as colunas em maiúsculas, como o
+        SQL Server devolvia).
+    '''
     def __init__(self, server_ini: Postgree):
         self._server = server_ini.DB_SERV
         self._database = server_ini.DB_DATA
@@ -337,62 +361,163 @@ class Postgres:
         self._password = server_ini.DB_PASS
         self._port = server_ini.DB_PORT or 5432
 
-        self._command = None
+        self.__command = None
+        self.__params = None
 
-        self._connection_string = (
-            f"host={self._server} "
-            f"port={self._port} "
-            f"dbname={self._database} "
-            f"user={self._user} "
-            f"password={self._password}"
+        # make_conninfo escapa corretamente senhas com espaço, aspas, '@', etc.
+        self._connectionString = make_conninfo(
+            host=self._server,
+            port=self._port,
+            dbname=self._database,
+            user=self._user,
+            password=self._password,
+            connect_timeout=10,
         )
 
+        # Dicionário de erros conhecidos (SQLSTATE do PostgreSQL)
+        self.__errorsPostgres = {
+            '08001': 'Connection failure',
+            '08006': 'Connection failure (connection lost)',
+            '28P01': 'Invalid password',
+            '28000': 'Invalid authorization specification',
+            '23000': 'Integrity constraint violation',
+            '23502': 'NOT NULL violation',
+            '23503': 'Foreign key violation',
+            '23505': 'Unique constraint violation',
+            '23514': 'Check constraint violation',
+            '42601': 'Syntax error',
+            '42501': 'Insufficient privilege',
+            '42P01': 'Table or view not found',
+            '42703': 'Column not found',
+            '42P07': 'Table already exists',
+            '42701': 'Column already exists',
+            '22001': 'String data, right-truncated (value too long)',
+            '22003': 'Numeric value out of range',
+            '22007': 'Invalid datetime format',
+            '40001': 'Serialization failure',
+            '40P01': 'Deadlock detected',
+            '55P03': 'Lock not available (lock timeout)',
+        }
 
-    def _set_command(self,command):
-        self._command = command
+    ### compatibilidade com a interface antiga desta classe ###
+    def _set_command(self, command):
+        self.setCommand(command)
 
+    def setCommand(self, command, params=None):
+        '''define o SQL e (opcional) os parâmetros: tupla/lista para %s ou dict para %(nome)s'''
+        self.__command = command
+        self.__params = params
 
     def _get_connection(self):
-        return psycopg.connect(self._connection_string)
-    
+        return psycopg.connect(self._connectionString)
 
-    def db_select(self) -> List[tuple]:
-        command = self._command
-        
+    @staticmethod
+    def _colunas(cursor) -> List[str]:
+        '''nomes das colunas em MAIÚSCULAS (igual ao retorno do SQL Server nas queries do projeto)'''
+        return [col.name.upper() for col in cursor.description]
+
+    def get_validation(self):
         with self._get_connection() as conn:
             with conn.cursor() as cursor:
-                cursor.execute(command)
-                data = cursor.fetchall()
-                return data
-        
+                cursor.execute(self.__command, self.__params)
+                return bool(cursor.fetchall())
 
-    def db_select_dicionario(self) -> List[dict]:
-        command = self._command
-        
+    def stringPBS(self):
+        '''SELECT -> lista de tuplas'''
         with self._get_connection() as conn:
             with conn.cursor() as cursor:
-                cursor.execute(command)
-                columns = [col[0] for col in cursor.description]
-                
-                return  [
-                    dict(zip(columns, row)) 
-                    for row in cursor.fetchall()
-                    ]
-                 
+                cursor.execute(self.__command, self.__params)
+                return cursor.fetchall()
 
+    def stringPBSDicionario(self):
+        '''SELECT -> lista de dicionários {COLUNA: valor}'''
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(self.__command, self.__params)
+                colunas = self._colunas(cursor)
+                return [dict(zip(colunas, linha)) for linha in cursor.fetchall()]
 
-    def db_insert(self) -> bool:
+    def insertPBS(self):
+        '''INSERT/UPDATE/DELETE com commit. lock_timeout de 1500ms (equivale ao SET LOCK_TIMEOUT 1500
+        do SQL Server): havendo bloqueio, levanta psycopg.errors.LockNotAvailable -> TRATAR no chamador.'''
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute('SET lock_timeout = 1500')
+                cursor.execute(self.__command, self.__params)
+            conn.commit()
+
+    def insertPBSFixed(self):
+        '''executa, commita e devolve as linhas (ex.: INSERT ... RETURNING); None se não houver resultado'''
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(self.__command, self.__params)
+                result = cursor.fetchall() if cursor.description else None
+            conn.commit()
+            return result
+
+    def insertPBSReturn(self):
+        '''executa, commita e devolve (str) a 1ª coluna da 1ª linha (ex.: INSERT ... RETURNING id)'''
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cursor:
-                    cursor.execute(self._command)
+                    cursor.execute(self.__command, self.__params)
+                    row = cursor.fetchone() if cursor.description else None
+                conn.commit()
+                return str(row[0]) if row else None
+        except Exception as e:
+            print(e)
+            return None
+
+    def ifExistTable(self, nameTable: str):
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    'SELECT 1 FROM information_schema.tables '
+                    'WHERE table_schema = current_schema() AND lower(table_name) = lower(%s)',
+                    (nameTable,)
+                )
+                return cursor.fetchone() is not None
+
+    def createTable(self, nameTable: str, primaryKey):
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        pgsql.SQL('CREATE TABLE {} ({} INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)').format(
+                            pgsql.Identifier(nameTable), pgsql.Identifier(primaryKey))
+                    )
+                conn.commit()
+            return {'message': 'success'}
+        except psycopg.Error as e:
+            codigo = e.sqlstate or ''
+            return {'message': 'error', 'info': self.__errorsPostgres.get(codigo, f'{e}')}
+
+    def addColumnTable(self, nameTable: str, column: str, type: str, size):
+        '''ALTER TABLE ... ADD COLUMN IF NOT EXISTS coluna tipo[(tamanho)] NULL'''
+        tipo = f'{type}({size})' if size not in ('', None) else type
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        pgsql.SQL('ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} ').format(
+                            pgsql.Identifier(nameTable), pgsql.Identifier(column))
+                        + pgsql.SQL(tipo) + pgsql.SQL(' NULL')
+                    )
+                conn.commit()
+            return {'status': 'success', 'message': 'query was executed'}
+        except Exception as e:
+            return {'status': 'error', 'message': f'{e}'}
+
+    ### nomes usados na versão anterior desta classe (mantidos por compatibilidade) ###
+    def db_select(self) -> List[tuple]:
+        return self.stringPBS()
+
+    def db_select_dicionario(self) -> List[dict]:
+        return self.stringPBSDicionario()
+
+    def db_insert(self) -> bool:
+        try:
+            self.insertPBS()
             return True
         except Exception:
             return False
-
-
-
-
-
-
-    
